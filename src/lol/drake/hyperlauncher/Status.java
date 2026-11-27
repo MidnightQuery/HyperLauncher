@@ -15,7 +15,7 @@ import android.util.Log;
  * package; if the module is running in there, it answers with what it knows, and carries out the one or two
  * things the setup screen may ask of it. Nobody but the module's own app is answered.
  *
- * This class is loaded in three places: the module's app, MiuiHome and the third-party launcher. It must not
+ * This class is loaded in two places: the module's app and MiuiHome. It must not
  * touch anything of the Xposed API.
  */
 final class Status {

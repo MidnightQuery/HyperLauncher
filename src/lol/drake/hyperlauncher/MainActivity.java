@@ -55,7 +55,7 @@ public final class MainActivity extends Activity {
 
     // what the last check found
     private String home, homeLabel;
-    private Bundle system, launcher;
+    private Bundle system;
     private boolean checking;
     private int round;
 
@@ -109,8 +109,8 @@ public final class MainActivity extends Activity {
         actions = column();
         page.addView(actions, new LinearLayout.LayoutParams(-1, -2));
 
-        TextView foot = text("Needs root and LSPosed. Enable the module there and tick System launcher and your "
-                + "launcher in its scope; this screen checks the rest.", 13, c.onSurfaceVariant, false);
+        TextView foot = text("Needs root and LSPosed. Enable the module there and tick System launcher in its "
+                + "scope; this screen checks the rest.", 13, c.onSurfaceVariant, false);
         foot.setLineSpacing(px(2), 1f);
         page.addView(foot, margins(-1, -2, 6, 22, 6, 0));
 
@@ -144,16 +144,7 @@ public final class MainActivity extends Activity {
         ask(SYSTEM_LAUNCHER, null, sys -> {
             if (mine != round) return;
             system = sys;
-            if (home == null || home.equals(SYSTEM_LAUNCHER)) {
-                launcher = null;
-                done(mine);
-            } else {
-                ask(home, null, la -> {
-                    if (mine != round) return;
-                    launcher = la;
-                    done(mine);
-                });
-            }
+            done(mine);
         });
         if (rows.getChildCount() == 0) render();
     }
@@ -309,16 +300,6 @@ public final class MainActivity extends Activity {
             }));
         } else {
             out.add(new Item(OK, "Default launcher", their + " is the home screen.", null, null));
-            if (launcher == null) {
-                out.add(new Item(BAD, "Module in " + their, "Not running there. Tick " + their + " in the module's "
-                        + "scope in LSPosed, then restart it and open the home screen once.", "Restart",
-                        () -> restart(home, their)));
-            } else if (!Status.VERSION.equals(launcher.getString("version"))) {
-                out.add(new Item(BAD, "Module in " + their, "Still running version " + launcher.getString("version")
-                        + ". Restart it to load " + Status.VERSION + ".", "Restart", () -> restart(home, their)));
-            } else {
-                out.add(new Item(OK, "Module in " + their, "Running. Icon taps and positions are shared.", null, null));
-            }
         }
 
         boolean gestures = Settings.Global.getInt(getContentResolver(), GESTURES, 0) == 1;
@@ -326,12 +307,6 @@ public final class MainActivity extends Activity {
                 : new Item(BAD, "Gesture navigation", "Turned off. The system does this when the default launcher "
                 + "changes.", "Turn on", this::turnGesturesOn));
 
-        if (system != null && thirdParty && launcher != null) {
-            boolean linked = system.getBoolean("linked");
-            out.add(new Item(linked ? OK : UNKNOWN, "Home screen link", linked
-                    ? "The system launcher has a picture of " + their + " for its animations."
-                    : "No picture of " + their + " yet. Open its home screen once and come back.", null, null));
-        }
         return out;
     }
 
@@ -348,11 +323,11 @@ public final class MainActivity extends Activity {
         supporting.setTextColor(on);
         if (checking && first) {
             headline.setText("Checking");
-            supporting.setText("Asking the system launcher and your launcher.");
+            supporting.setText("Asking the system launcher.");
             cookie.set(c.onSurfaceVariant, c.surfaceHigh, Cookie.NONE);
         } else if (bad == 0) {
             headline.setText("All set");
-            supporting.setText("Gestures, recents and the stock animations are working with "
+            supporting.setText("Gestures and recents are working with "
                     + (homeLabel == null ? "your launcher" : homeLabel) + ".");
             cookie.set(c.primary, c.onPrimary, Cookie.CHECK);
         } else {
@@ -368,10 +343,6 @@ public final class MainActivity extends Activity {
         actions.removeAllViews();
         actions.addView(button("Restart system launcher", c.primary, c.onPrimary,
                 () -> restart(SYSTEM_LAUNCHER, "the system launcher")), margins(-1, 64, 0, 0, 0, 0));
-        if (home != null && !home.equals(SYSTEM_LAUNCHER)) {
-            actions.addView(button("Restart " + homeLabel, c.secondaryContainer, c.onSecondaryContainer,
-                    () -> restart(home, homeLabel)), margins(-1, 64, 0, 10, 0, 0));
-        }
         actions.addView(button("Check again", c.surfaceHigh, c.onSurface, this::check), margins(-1, 64, 0, 10, 0, 0));
     }
 
