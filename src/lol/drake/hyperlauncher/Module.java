@@ -60,6 +60,9 @@ public class Module extends XposedModule {
     private static volatile long springAt;
     private static volatile boolean settled = true;
     private static volatile boolean homeGesture;
+    private static volatile int gestureSeq;
+    private static volatile long gestureDownAt;
+    private static volatile long gestureUpAt;
 
     // MiuiHome's launcher
     private static volatile boolean launcherResumed;
@@ -244,12 +247,16 @@ public class Module extends XposedModule {
             Object t = chain.getArg(0);
             if (t != null) {
                 String type = t.toString();
+                long now = SystemClock.uptimeMillis();
                 lastAnimType = type;
                 animating = true;
-                animAt = SystemClock.uptimeMillis();
+                animAt = now;
                 settled = false;
+                logGesture("setWindowAnimType(" + type + ")");
                 if (type.startsWith("CLOSE_TO_RECENTS")) {
                     homeGesture = false;
+                } else if (type.startsWith("CLOSE_TO_HOME") && proxyMode() && now - launchingAt >= 2500) {
+                    openRealHome("setWindowAnimType:" + type);
                 }
             }
             return chain.proceed();
@@ -261,6 +268,7 @@ public class Module extends XposedModule {
             return chain.proceed();
         });
         hook(nav.getDeclaredMethod("checkAndLauncherHome")).intercept(chain -> {
+            logGesture("checkAndLauncherHome(proxy=" + proxyMode() + ")");
             if (!proxyMode()) return chain.proceed();
             bringOwnLauncherFront();
             return null;
@@ -269,6 +277,9 @@ public class Module extends XposedModule {
             MotionEvent ev = (MotionEvent) chain.getArg(0);
             int a = ev.getActionMasked();
             if (a == MotionEvent.ACTION_DOWN) {
+                gestureSeq++;
+                gestureDownAt = SystemClock.uptimeMillis();
+                gestureUpAt = 0;
                 touching = true;
                 boolean atHome = foregroundIsHome();
                 homeGesture = atHome && ownLauncher() != null;
@@ -278,6 +289,9 @@ public class Module extends XposedModule {
                 gestureY = ev.getRawY();
             } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
                 touching = false;
+                gestureUpAt = SystemClock.uptimeMillis();
+                logGesture("touch " + (a == MotionEvent.ACTION_UP ? "UP" : "CANCEL")
+                        + " (homeGesture=" + homeGesture + ", cold=" + coldGesture + ")");
                 if (homeGesture) {
                     for (long wait : new long[]{120, 280, 480, 800}) {
                         main.postDelayed(this::endHomeGestureIfRested, wait);
@@ -288,7 +302,7 @@ public class Module extends XposedModule {
                 float up = gestureY - ev.getRawY();
                 if (coldGesture && a == MotionEvent.ACTION_UP && up > 250 && up > Math.abs(ev.getRawX() - gestureX)) {
                     main.postDelayed(() -> {
-                        if (!foregroundIsHome() && !animatingNow()) openRealHome();
+                        if (!foregroundIsHome() && !animatingNow()) openRealHome("coldGesture");
                     }, 150);
                 }
                 coldGesture = false;
@@ -312,17 +326,19 @@ public class Module extends XposedModule {
             settled = true;
             Object r = chain.proceed();
             String type = lastAnimType;
+            boolean toHome = (Boolean) chain.getArg(0);
             lastAnimType = null;
             animating = false;
             springAt = 0;
+            logGesture("finishTransition(toHome=" + toHome + ", type=" + type + ")");
             if (SystemClock.uptimeMillis() - launchingAt < 2500) {
                 return r;
             }
-            if ((Boolean) chain.getArg(0) && type != null && type.startsWith("CLOSE_TO_HOME")) {
-                openRealHome();
+            if (toHome && type != null && type.startsWith("CLOSE_TO_HOME")) {
+                openRealHome("finishTransition");
             } else {
                 Activity a = launcherRef.get();
-                if (a != null) main.postDelayed(() -> leaveIfIdle(a), 32);
+                if (a != null) main.postDelayed(() -> leaveIfIdle(a, "finishTransition-other"), 32);
             }
             return r;
         });
@@ -341,12 +357,15 @@ public class Module extends XposedModule {
             View decor = a.getWindow().getDecorView();
             hideDesktop(a);
             startWatchdog(a);
+            logGesture("BaseLauncher.onResume(prewarming=" + prewarming + ", homeGesture=" + homeGesture + ")");
+            decor.getViewTreeObserver().registerFrameCommitCallback(() ->
+                    logGesture("BaseLauncher frame committed"));
             if (prewarming) {
                 prewarming = false;
-                decor.post(this::openRealHome);
+                decor.post(() -> openRealHome("prewarm"));
             } else if (!homeGesture) {
                 // in front with no gesture behind it: an app above it closed. Nothing of its own to show.
-                decor.postDelayed(() -> leaveIfIdle(a), 150);
+                decor.postDelayed(() -> leaveIfIdle(a, "onResume-idle"), 150);
             }
             return r;
         });
@@ -371,8 +390,9 @@ public class Module extends XposedModule {
             resolveStates();
             if (st != null && st == normalState && prev != null
                     && (prev == overviewState || prev == overviewWindowState)) {
+                logGesture("LauncherState(" + prev + " -> " + st + ")");
                 Activity a = launcherRef.get();
-                if (a != null) main.postDelayed(() -> leaveIfIdle(a), 30);
+                if (a != null) main.postDelayed(() -> leaveIfIdle(a, "leavingRecents"), 30);
             }
             return r;
         });
@@ -522,7 +542,7 @@ public class Module extends XposedModule {
         }
         if (animatingNow()) return;
         homeGesture = false;
-        openRealHome();
+        openRealHome("endHomeGestureIfRested");
     }
 
     /** Puts MiuiHome's Launcher in front so its gesture and recents transitions can run. */
@@ -589,8 +609,8 @@ public class Module extends XposedModule {
         }
     }
 
-    private void leaveIfIdle(Activity a) {
-        if (idleInFront(a)) openRealHome();
+    private void leaveIfIdle(Activity a, String reason) {
+        if (idleInFront(a)) openRealHome(reason);
     }
 
     /** MiuiHome's own desktop must not show; only its recents UI is wanted. */
@@ -640,7 +660,7 @@ public class Module extends XposedModule {
                 if (idleInFront(a)) {
                     if (++strikes[0] >= WATCHDOG_STRIKES) {
                         strikes[0] = 0;
-                        openRealHome();
+                        openRealHome("watchdog");
                     }
                 } else {
                     strikes[0] = 0;
@@ -726,10 +746,24 @@ public class Module extends XposedModule {
         return ActivityOptions.makeCustomAnimation(c, 0, 0);
     }
 
-    private void openRealHome() {
+    private static void logGesture(String msg) {
+        long now = SystemClock.uptimeMillis();
+        long base = gestureUpAt > 0 ? gestureUpAt : gestureDownAt;
+        long dt = base > 0 ? now - base : -1;
+        Log.i(TAG, "[g#" + gestureSeq + (dt >= 0 ? " +" + dt + "ms" : "") + "] " + msg);
+    }
+
+    private void openRealHome(String reason) {
+        if (!"prewarm".equals(reason) && foregroundIsHome()) {
+            logGesture("openRealHome(" + reason + ") skipped: real home already foreground");
+            return;
+        }
         synchronized (Module.class) {
             long now = SystemClock.uptimeMillis();
-            if (now - lastHomeStart < DEDUPE_MS) return;
+            if (now - lastHomeStart < DEDUPE_MS) {
+                logGesture("openRealHome(" + reason + ") deduped");
+                return;
+            }
             lastHomeStart = now;
         }
         try {
@@ -737,14 +771,18 @@ public class Module extends XposedModule {
             homeCacheAt = 0;
             ComponentName home = (ComponentName) currentDefaultHome.invoke(null);
             if (app == null || home == null || MIUI_HOME.equals(home.getPackageName())
-                    || isSetupOrResolver(home.getPackageName())) return;
+                    || isSetupOrResolver(home.getPackageName())) {
+                logGesture("openRealHome(" + reason + ") aborted: home=" + home);
+                return;
+            }
             Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
                     .setComponent(home)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
                             | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            logGesture("openRealHome(" + reason + ") -> startActivity(" + home.flattenToShortString() + ")");
             app.startActivity(i, noAnimation(app).toBundle());
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "openRealHome failed", t);
+            log(Log.ERROR, TAG, "openRealHome(" + reason + ") failed", t);
         }
     }
 
