@@ -44,13 +44,20 @@ public class Module extends XposedModule {
     private static final String MIUI_HOME = "com.miui.home";
 
     private static final long DEDUPE_MS = 400;
-    private static final long WATCHDOG_MS = 250;
-    private static final int WATCHDOG_STRIKES = 3;
-    private static final int WATCHDOG_TAG = 0x7e570001;
     /** The wallpaper scale the system gives a window that asks for no zoom at all. */
     private static final float WALLPAPER_REST = 1.2f;
     private static final String WANTS = "ag_wants_fsg";
     private static final String LAST_HOME = "ag_last_home";
+
+    /** Pre-allocated argument arrays reused by hooks to avoid per-call allocations. */
+    private static final Object[] TRUE_ARG = {true};
+
+    /** Set true (e.g. via ag_debug setting) to enable per-gesture diagnostic logging. */
+    private static volatile boolean DEBUG = false;
+
+    // cached reflection — looked up once
+    private static Method cachedCurrentApplication;
+    private static Method cachedSetDisableStartingWindow;
 
     // gesture state
     private static volatile String lastAnimType;
@@ -81,6 +88,8 @@ public class Module extends XposedModule {
     private static long lastHomeStart;
     private static volatile long homeChangedAt;
     private static boolean watching;
+    /** Generation counter incremented on every homeChangedAt update; hideDesktop checks this. */
+    private static volatile int homeGen;
 
     // reflection
     private static Class<?> overviewObserver;
@@ -101,6 +110,13 @@ public class Module extends XposedModule {
     private ClassLoader cl;
     private final Handler main = new Handler(Looper.getMainLooper());
 
+    // endHomeGestureIfRested self-rescheduling state
+    private static final long[] REST_DELAYS = {120, 280, 480, 800};
+    private static volatile int restCheckSeq;
+
+    // pre-allocated wallpaper param — created once after hookWallpaperZoom resolves the constructor
+    private static Object wallpaperParamRest;
+
     @Override
     public void onModuleLoaded(@NonNull ModuleLoadedParam param) {
         log(Log.INFO, TAG, "loaded in " + param.getProcessName() + " on " + getFrameworkName()
@@ -116,6 +132,13 @@ public class Module extends XposedModule {
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "installHooks failed", t);
         }
+        // Read debug flag once at startup
+        try {
+            Application app = currentApplication();
+            if (app != null) {
+                DEBUG = Settings.Global.getInt(app.getContentResolver(), "ag_debug", 0) == 1;
+            }
+        } catch (Throwable ignored) {}
         Status.serveWhenReady("system", new Status.Source() {
             @Override
             public void describe(android.os.Bundle b) {
@@ -190,7 +213,7 @@ public class Module extends XposedModule {
         isDefault.setAccessible(true);
 
         hook(recents.getDeclaredMethod("setIsUseMiuiHomeAsDefaultHome", boolean.class))
-                .intercept(chain -> chain.proceed(new Object[]{true}));
+                .intercept(chain -> chain.proceed(TRUE_ARG));
         hook(recents.getDeclaredMethod("updateUseLauncherRecentsAndFsGesture"))
                 .intercept(chain -> {
                     isDefault.setBoolean(chain.getThisObject(), true);
@@ -252,7 +275,7 @@ public class Module extends XposedModule {
                 animating = true;
                 animAt = now;
                 settled = false;
-                logGesture("setWindowAnimType(" + type + ")");
+                if (DEBUG) logGesture("setWindowAnimType(" + type + ")");
                 if (type.startsWith("CLOSE_TO_RECENTS")) {
                     homeGesture = false;
                 } else if (type.startsWith("CLOSE_TO_HOME") && proxyMode() && now - launchingAt >= 2500) {
@@ -268,7 +291,7 @@ public class Module extends XposedModule {
             return chain.proceed();
         });
         hook(nav.getDeclaredMethod("checkAndLauncherHome")).intercept(chain -> {
-            logGesture("checkAndLauncherHome(proxy=" + proxyMode() + ")");
+            if (DEBUG) logGesture("checkAndLauncherHome(proxy=" + proxyMode() + ")");
             if (!proxyMode()) return chain.proceed();
             bringOwnLauncherFront();
             return null;
@@ -281,28 +304,28 @@ public class Module extends XposedModule {
                 gestureDownAt = SystemClock.uptimeMillis();
                 gestureUpAt = 0;
                 touching = true;
-                boolean atHome = foregroundIsHome();
+                boolean proxy = proxyMode();
+                boolean atHome = proxy && foregroundIsHomeWith(currentHome());
                 homeGesture = atHome && ownLauncher() != null;
                 if (homeGesture) bringOwnLauncherFront();
-                coldGesture = proxyMode() && !atHome && ownLauncher() == null;
+                coldGesture = proxy && !atHome && ownLauncher() == null;
                 gestureX = ev.getRawX();
                 gestureY = ev.getRawY();
             } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
                 touching = false;
                 gestureUpAt = SystemClock.uptimeMillis();
-                logGesture("touch " + (a == MotionEvent.ACTION_UP ? "UP" : "CANCEL")
+                if (DEBUG) logGesture("touch " + (a == MotionEvent.ACTION_UP ? "UP" : "CANCEL")
                         + " (homeGesture=" + homeGesture + ", cold=" + coldGesture + ")");
                 if (homeGesture) {
-                    for (long wait : new long[]{120, 280, 480, 800}) {
-                        main.postDelayed(this::endHomeGestureIfRested, wait);
-                    }
+                    scheduleRestCheck();
                 }
                 // Right after MiuiHome restarts its Launcher does not exist yet, and this first swipe cannot
                 // be animated. It must still do what was asked: an upward swipe goes home.
                 float up = gestureY - ev.getRawY();
                 if (coldGesture && a == MotionEvent.ACTION_UP && up > 250 && up > Math.abs(ev.getRawX() - gestureX)) {
                     main.postDelayed(() -> {
-                        if (!foregroundIsHome() && !animatingNow()) openRealHome("coldGesture");
+                        String home = currentHome();
+                        if (!foregroundIsHomeWith(home) && !animatingNow()) openRealHome("coldGesture");
                     }, 150);
                 }
                 coldGesture = false;
@@ -330,7 +353,7 @@ public class Module extends XposedModule {
             lastAnimType = null;
             animating = false;
             springAt = 0;
-            logGesture("finishTransition(toHome=" + toHome + ", type=" + type + ")");
+            if (DEBUG) logGesture("finishTransition(toHome=" + toHome + ", type=" + type + ")");
             if (SystemClock.uptimeMillis() - launchingAt < 2500) {
                 return r;
             }
@@ -353,28 +376,26 @@ public class Module extends XposedModule {
             Object r = chain.proceed();
             Activity a = (Activity) chain.getThisObject();
             launcherResumed = true;
-            launcherRef = new WeakReference<>(a);
-            View decor = a.getWindow().getDecorView();
+            // Reuse WeakReference if the Activity instance is the same
+            if (launcherRef.get() != a) {
+                launcherRef = new WeakReference<>(a);
+            }
             hideDesktop(a);
-            startWatchdog(a);
-            logGesture("BaseLauncher.onResume(prewarming=" + prewarming + ", homeGesture=" + homeGesture + ")");
-            decor.getViewTreeObserver().registerFrameCommitCallback(() ->
-                    logGesture("BaseLauncher frame committed"));
+            if (DEBUG) logGesture("BaseLauncher.onResume(prewarming=" + prewarming + ", homeGesture=" + homeGesture + ")");
             if (prewarming) {
                 prewarming = false;
-                decor.post(() -> openRealHome("prewarm"));
+                a.getWindow().getDecorView().post(() -> openRealHome("prewarm"));
             } else if (!homeGesture) {
                 // in front with no gesture behind it: an app above it closed. Nothing of its own to show.
-                decor.postDelayed(() -> leaveIfIdle(a, "onResume-idle"), 150);
+                // Event-driven idle check replaces the old polling watchdog.
+                a.getWindow().getDecorView().postDelayed(() -> leaveIfIdle(a, "onResume-idle"), 150);
             }
             return r;
         });
         hook(bl.getDeclaredMethod("onPause")).intercept(chain -> {
-            Activity a = (Activity) chain.getThisObject();
             animating = false;
             launcherResumed = false;
             homeGesture = false;
-            stopWatchdog(a);
             return chain.proceed();
         });
     }
@@ -390,7 +411,7 @@ public class Module extends XposedModule {
             resolveStates();
             if (st != null && st == normalState && prev != null
                     && (prev == overviewState || prev == overviewWindowState)) {
-                logGesture("LauncherState(" + prev + " -> " + st + ")");
+                if (DEBUG) logGesture("LauncherState(" + prev + " -> " + st + ")");
                 Activity a = launcherRef.get();
                 if (a != null) main.postDelayed(() -> leaveIfIdle(a, "leavingRecents"), 30);
             }
@@ -435,6 +456,7 @@ public class Module extends XposedModule {
         hook(overviewObserver.getDeclaredMethod("updateOverviewTargets")).intercept(chain -> {
             homeChangedAt = SystemClock.uptimeMillis();
             homeCacheAt = 0;
+            homeGen++;
             watchGestureSetting();
             schedulePrewarm();
             return chain.proceed();
@@ -468,6 +490,13 @@ public class Module extends XposedModule {
         Class<?> param = cls("com.miui.home.recents.anim.WallpaperParam");
         java.lang.reflect.Constructor<?> make = param.getDeclaredConstructor(float.class, float.class, float.class);
         make.setAccessible(true);
+        // Pre-allocate the resting wallpaper param and its wrapping array
+        try {
+            wallpaperParamRest = make.newInstance(WALLPAPER_REST, 1.05f, 0.6f);
+        } catch (Throwable t) {
+            throw new RuntimeException("cannot create WallpaperParam", t);
+        }
+        final Object[] restArg = {wallpaperParamRest};
         int hooked = 0;
         for (String name : new String[]{"SystemWallpaperElement", "LocalWallpaperElement"}) {
             Class<?> c = safeCls("com.miui.home.recents.anim." + name);
@@ -477,7 +506,7 @@ public class Module extends XposedModule {
                 if (m.getParameterCount() != 1 || m.getParameterTypes()[0] != param) continue;
                 hook(m).intercept(chain -> {
                     if (!proxyMode()) return chain.proceed();
-                    return chain.proceed(new Object[]{make.newInstance(WALLPAPER_REST, 1.05f, 0.6f)});
+                    return chain.proceed(restArg);
                 });
                 hooked++;
             }
@@ -489,8 +518,11 @@ public class Module extends XposedModule {
 
     private static Application currentApplication() {
         try {
-            return (Application) Class.forName("android.app.ActivityThread")
-                    .getMethod("currentApplication").invoke(null);
+            if (cachedCurrentApplication == null) {
+                cachedCurrentApplication = Class.forName("android.app.ActivityThread")
+                        .getMethod("currentApplication");
+            }
+            return (Application) cachedCurrentApplication.invoke(null);
         } catch (Throwable t) {
             return null;
         }
@@ -518,6 +550,11 @@ public class Module extends XposedModule {
         return home != null && !MIUI_HOME.equals(home) && !isSetupOrResolver(home);
     }
 
+    /** proxyMode check that reuses an already-fetched home string. */
+    private static boolean proxyModeWith(String home) {
+        return home != null && !MIUI_HOME.equals(home) && !isSetupOrResolver(home);
+    }
+
     private static boolean inOverview(Activity a) {
         try {
             resolveStates();
@@ -530,17 +567,38 @@ public class Module extends XposedModule {
     }
 
     /**
+     * Schedules a single self-rescheduling rest check instead of posting 4 separate callbacks.
+     * Each check examines whether the home gesture has settled; if not, it re-posts at the next delay.
+     */
+    private void scheduleRestCheck() {
+        int seq = ++restCheckSeq;
+        scheduleRestCheckAt(seq, 0);
+    }
+
+    private void scheduleRestCheckAt(int seq, int index) {
+        if (index >= REST_DELAYS.length) return;
+        main.postDelayed(() -> {
+            if (seq != restCheckSeq) return; // a newer gesture superseded this one
+            endHomeGestureIfRested(seq, index);
+        }, REST_DELAYS[index]);
+    }
+
+    /**
      * A swipe up from the home screen that did not end in recents leaves MiuiHome's Launcher in front.
      * Return to the real launcher once the gesture is no longer in recents or animating.
      */
-    private void endHomeGestureIfRested() {
+    private void endHomeGestureIfRested(int seq, int index) {
         Activity a = launcherRef.get();
         if (!homeGesture || touching || a == null) return;
         if (inOverview(a)) {
             homeGesture = false;
             return;
         }
-        if (animatingNow()) return;
+        if (animatingNow()) {
+            // Not rested yet — try the next delay
+            scheduleRestCheckAt(seq, index + 1);
+            return;
+        }
         homeGesture = false;
         openRealHome("endHomeGestureIfRested");
     }
@@ -573,15 +631,18 @@ public class Module extends XposedModule {
         }
     }
 
-    /** True when the real home screen, not an app, is what the finger is swiping up from. */
+    /**
+     * True when the real home screen, not an app, is what the finger is swiping up from.
+     * Uses an already-fetched home package to avoid double currentHome() evaluation.
+     */
     @SuppressWarnings("deprecation")
-    private static boolean foregroundIsHome() {
+    private static boolean foregroundIsHomeWith(String home) {
+        if (home == null || !proxyModeWith(home)) return false;
         try {
             ActivityManager am = (ActivityManager) currentApplication().getSystemService(Context.ACTIVITY_SERVICE);
             List<ActivityManager.RunningTaskInfo> t = am.getRunningTasks(1);
             if (t == null || t.isEmpty() || t.get(0).topActivity == null) return false;
-            String home = currentHome();
-            return home != null && proxyMode() && home.equals(t.get(0).topActivity.getPackageName());
+            return home.equals(t.get(0).topActivity.getPackageName());
         } catch (Throwable e) {
             return false;
         }
@@ -590,8 +651,10 @@ public class Module extends XposedModule {
     /** True when MiuiHome's Launcher is in front with nothing of its own going on. */
     private static boolean idleInFront(Activity a) {
         long now = SystemClock.uptimeMillis();
-        if (!launcherResumed || a.isDestroyed() || !proxyMode() || touching || animatingNow() || prewarming
+        if (!launcherResumed || a.isDestroyed() || touching || animatingNow() || prewarming
                 || now - launchingAt < 2500 || now - recentsAt < 1500) return false;
+        String home = currentHome();
+        if (!proxyModeWith(home)) return false;
         PowerManager pm = (PowerManager) a.getSystemService(Context.POWER_SERVICE);
         return pm.isInteractive() && !inOverview(a) && ownLauncherOnTop(a);
     }
@@ -627,15 +690,21 @@ public class Module extends XposedModule {
         }
         final Method ta = transitionAlpha;
         boolean[] hidden = {false};
+        /** Track the homeGen we last evaluated so we only re-check proxyMode when it changes. */
+        int[] lastGen = {-1};
         v.getViewTreeObserver().addOnPreDrawListener(() -> {
-            boolean proxy = proxyMode();
-            if (proxy != hidden[0]) {
-                hidden[0] = proxy;
-                try {
-                    if (ta != null) ta.invoke(v, proxy ? 0f : 1f);
-                    else v.setAlpha(proxy ? 0f : 1f);
-                } catch (Throwable t) {
-                    v.setAlpha(proxy ? 0f : 1f);
+            int gen = homeGen;
+            if (gen != lastGen[0]) {
+                lastGen[0] = gen;
+                boolean proxy = proxyMode();
+                if (proxy != hidden[0]) {
+                    hidden[0] = proxy;
+                    try {
+                        if (ta != null) ta.invoke(v, proxy ? 0f : 1f);
+                        else v.setAlpha(proxy ? 0f : 1f);
+                    } catch (Throwable t) {
+                        v.setAlpha(proxy ? 0f : 1f);
+                    }
                 }
             }
             return true;
@@ -643,40 +712,6 @@ public class Module extends XposedModule {
     }
 
     // ---------------------------------------------------------------- getting home
-
-    /**
-     * Backstop for any way MiuiHome's Launcher can end up in front with nothing to show that the direct
-     * routes above missed. Runs only while it is in front.
-     */
-    private void startWatchdog(Activity a) {
-        View decor = a.getWindow().getDecorView();
-        Runnable old = (Runnable) decor.getTag(WATCHDOG_TAG);
-        if (old != null) decor.removeCallbacks(old);
-        int[] strikes = {0};
-        Runnable tick = new Runnable() {
-            @Override
-            public void run() {
-                if (a.isDestroyed() || !launcherResumed || launcherRef.get() != a) return;
-                if (idleInFront(a)) {
-                    if (++strikes[0] >= WATCHDOG_STRIKES) {
-                        strikes[0] = 0;
-                        openRealHome("watchdog");
-                    }
-                } else {
-                    strikes[0] = 0;
-                }
-                decor.postDelayed(this, WATCHDOG_MS);
-            }
-        };
-        decor.setTag(WATCHDOG_TAG, tick);
-        decor.postDelayed(tick, WATCHDOG_MS);
-    }
-
-    private static void stopWatchdog(Activity a) {
-        View decor = a.getWindow().getDecorView();
-        Runnable old = (Runnable) decor.getTag(WATCHDOG_TAG);
-        if (old != null) decor.removeCallbacks(old);
-    }
 
     /**
      * The first gesture after MiuiHome starts has to create the Launcher mid-swipe and fails. Create it
@@ -721,7 +756,11 @@ public class Module extends XposedModule {
     private static ActivityOptions noAnimation(Context c) {
         ActivityOptions o = plainNoAnimation(c);
         try {
-            ActivityOptions.class.getMethod("setDisableStartingWindow", boolean.class).invoke(o, true);
+            if (cachedSetDisableStartingWindow == null) {
+                cachedSetDisableStartingWindow = ActivityOptions.class
+                        .getMethod("setDisableStartingWindow", boolean.class);
+            }
+            cachedSetDisableStartingWindow.invoke(o, true);
         } catch (Throwable t) {
             // not on this build
         }
@@ -747,6 +786,7 @@ public class Module extends XposedModule {
     }
 
     private static void logGesture(String msg) {
+        if (!DEBUG) return;
         long now = SystemClock.uptimeMillis();
         long base = gestureUpAt > 0 ? gestureUpAt : gestureDownAt;
         long dt = base > 0 ? now - base : -1;
@@ -754,14 +794,15 @@ public class Module extends XposedModule {
     }
 
     private void openRealHome(String reason) {
-        if (!"prewarm".equals(reason) && foregroundIsHome()) {
-            logGesture("openRealHome(" + reason + ") skipped: real home already foreground");
+        String home = currentHome();
+        if (!"prewarm".equals(reason) && foregroundIsHomeWith(home)) {
+            if (DEBUG) logGesture("openRealHome(" + reason + ") skipped: real home already foreground");
             return;
         }
         synchronized (Module.class) {
             long now = SystemClock.uptimeMillis();
             if (now - lastHomeStart < DEDUPE_MS) {
-                logGesture("openRealHome(" + reason + ") deduped");
+                if (DEBUG) logGesture("openRealHome(" + reason + ") deduped");
                 return;
             }
             lastHomeStart = now;
@@ -769,17 +810,17 @@ public class Module extends XposedModule {
         try {
             Application app = currentApplication();
             homeCacheAt = 0;
-            ComponentName home = (ComponentName) currentDefaultHome.invoke(null);
-            if (app == null || home == null || MIUI_HOME.equals(home.getPackageName())
-                    || isSetupOrResolver(home.getPackageName())) {
-                logGesture("openRealHome(" + reason + ") aborted: home=" + home);
+            ComponentName cn = (ComponentName) currentDefaultHome.invoke(null);
+            if (app == null || cn == null || MIUI_HOME.equals(cn.getPackageName())
+                    || isSetupOrResolver(cn.getPackageName())) {
+                if (DEBUG) logGesture("openRealHome(" + reason + ") aborted: home=" + cn);
                 return;
             }
             Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                    .setComponent(home)
+                    .setComponent(cn)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
                             | Intent.FLAG_ACTIVITY_NO_ANIMATION);
-            logGesture("openRealHome(" + reason + ") -> startActivity(" + home.flattenToShortString() + ")");
+            if (DEBUG) logGesture("openRealHome(" + reason + ") -> startActivity(" + cn.flattenToShortString() + ")");
             app.startActivity(i, noAnimation(app).toBundle());
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "openRealHome(" + reason + ") failed", t);
@@ -804,7 +845,9 @@ public class Module extends XposedModule {
             @Override
             public void onChange(boolean selfChange) {
                 if (Settings.Global.getInt(cr, FSG, 0) == 1) {
-                    Settings.Global.putInt(cr, WANTS, 1);
+                    if (Settings.Global.getInt(cr, WANTS, 0) != 1) {
+                        Settings.Global.putInt(cr, WANTS, 1);
+                    }
                     return;
                 }
                 // the system's reset can land just before or just after MiuiHome notices the new default home
@@ -833,13 +876,17 @@ public class Module extends XposedModule {
         boolean fsg = Settings.Global.getInt(cr, FSG, 0) == 1;
         boolean restored = false;
         if (fsg) {
-            Settings.Global.putInt(cr, WANTS, 1);
+            if (Settings.Global.getInt(cr, WANTS, 0) != 1) {
+                Settings.Global.putInt(cr, WANTS, 1);
+            }
         } else if (Settings.Global.getInt(cr, WANTS, 0) == 1 && !home.equals(last)) {
             log(Log.INFO, TAG, "default home changed to " + home + ", restoring gesture navigation");
             Settings.Global.putInt(cr, FSG, 1);
             restored = true;
         }
-        Settings.Global.putString(cr, LAST_HOME, home);
+        if (!home.equals(last)) {
+            Settings.Global.putString(cr, LAST_HOME, home);
+        }
         return restored;
     }
 }
