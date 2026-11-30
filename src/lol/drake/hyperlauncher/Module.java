@@ -74,7 +74,25 @@ public class Module extends XposedModule {
     // MiuiHome's launcher
     private static volatile boolean launcherResumed;
     private static WeakReference<Activity> launcherRef = new WeakReference<>(null);
+    /**
+     * Timestamp of the latest TaskView.launchTask() for diagnostics only.
+     * HOME suppression uses {@link #launchGestureSeq}, not a wall-clock window.
+     */
     private static volatile long launchingAt;
+    /**
+     * gestureSeq observed when launchTask() ran. HOME hand-off is suppressed only while
+     * {@code gestureSeq <= launchGestureSeq}: the task-selection transition itself must not be
+     * treated as a HOME request. A later ACTION_DOWN increments gestureSeq and lifts the suppress,
+     * so an immediate swipe-home after opening an app is never blocked by the prior launch.
+     * -1 means no active task-launch suppress.
+     */
+    private static volatile int launchGestureSeq = -1;
+    /**
+     * True until the finishTransition that belongs to the latest launchTask is observed.
+     * Prevents that late non-HOME finish from posting leaveIfIdle after a newer HOME gesture
+     * has already cleared {@link #launchGestureSeq}.
+     */
+    private static volatile boolean pendingLaunchFinish;
     private static volatile long recentsAt;
     private static Object stableState;
     private static volatile boolean prewarming;
@@ -278,8 +296,13 @@ public class Module extends XposedModule {
                 if (DEBUG) logGesture("setWindowAnimType(" + type + ")");
                 if (type.startsWith("CLOSE_TO_RECENTS")) {
                     homeGesture = false;
-                } else if (type.startsWith("CLOSE_TO_HOME") && proxyMode() && now - launchingAt >= 2500) {
-                    openRealHome("setWindowAnimType:" + type);
+                } else if (type.startsWith("CLOSE_TO_HOME") && proxyMode()) {
+                    if (suppressForTaskLaunch()) {
+                        if (DEBUG) logGesture("setWindowAnimType(" + type + ") suppressed: task-launch"
+                                + " (launchSeq=" + launchGestureSeq + ", +" + (now - launchingAt) + "ms)");
+                    } else {
+                        openRealHome("setWindowAnimType:" + type);
+                    }
                 }
             }
             return chain.proceed();
@@ -304,6 +327,14 @@ public class Module extends XposedModule {
                 gestureDownAt = SystemClock.uptimeMillis();
                 gestureUpAt = 0;
                 touching = true;
+                // A new navigation gesture is independent of any prior Recents task launch.
+                if (launchGestureSeq >= 0 && gestureSeq > launchGestureSeq) {
+                    if (DEBUG) logGesture("touch DOWN: lifted task-launch suppress (was launchSeq="
+                            + launchGestureSeq + ", +" + (gestureDownAt - launchingAt) + "ms)");
+                    launchGestureSeq = -1;
+                } else if (DEBUG) {
+                    logGesture("touch DOWN");
+                }
                 boolean proxy = proxyMode();
                 boolean atHome = proxy && foregroundIsHomeWith(currentHome());
                 homeGesture = atHome && ownLauncher() != null;
@@ -350,14 +381,38 @@ public class Module extends XposedModule {
             Object r = chain.proceed();
             String type = lastAnimType;
             boolean toHome = (Boolean) chain.getArg(0);
+            boolean arg1 = (Boolean) chain.getArg(1);
+            boolean arg2 = (Boolean) chain.getArg(2);
+            int arg3 = (Integer) chain.getArg(3);
             lastAnimType = null;
             animating = false;
             springAt = 0;
-            if (DEBUG) logGesture("finishTransition(toHome=" + toHome + ", type=" + type + ")");
-            if (SystemClock.uptimeMillis() - launchingAt < 2500) {
+            if (DEBUG) logGesture("finishTransition(toHome=" + toHome
+                    + ", b1=" + arg1 + ", b2=" + arg2 + ", i3=" + arg3 + ", type=" + type + ")");
+            boolean explicitHome = toHome && type != null && type.startsWith("CLOSE_TO_HOME");
+            // Swallow the Recents task-selection finish itself (even if a newer gesture already
+            // lifted launchGestureSeq), so it cannot post leaveIfIdle over an in-flight HOME.
+            if (pendingLaunchFinish && !explicitHome) {
+                pendingLaunchFinish = false;
+                if (DEBUG) logGesture("finishTransition suppressed: pending task-launch finish"
+                        + " (launchSeq=" + launchGestureSeq
+                        + ", +" + (SystemClock.uptimeMillis() - launchingAt) + "ms"
+                        + ", toHome=" + toHome + ", type=" + type + ")");
                 return r;
             }
-            if (toHome && type != null && type.startsWith("CLOSE_TO_HOME")) {
+            if (pendingLaunchFinish) {
+                pendingLaunchFinish = false; // explicit HOME won the race against the launch finish
+            }
+            // Same-gesture suppress: still ignore non-HOME finishes while on the launch's gestureSeq.
+            if (!explicitHome && suppressForTaskLaunch()) {
+                if (DEBUG) logGesture("finishTransition suppressed: task-launch"
+                        + " (launchSeq=" + launchGestureSeq
+                        + ", +" + (SystemClock.uptimeMillis() - launchingAt) + "ms"
+                        + ", toHome=" + toHome + ", type=" + type + ")");
+                return r;
+            }
+            if (explicitHome) {
+                if (DEBUG) logGesture("finishTransition HOME complete");
                 openRealHome("finishTransition");
             } else {
                 Activity a = launcherRef.get();
@@ -417,13 +472,26 @@ public class Module extends XposedModule {
             }
             return r;
         });
-        // opening a task from recents passes through the same state change; that is not a way home
+        // Opening a task from Recents passes through the same OVERVIEW→NORMAL state change as
+        // closing Recents to home. Bind suppression to the current gestureSeq so only that
+        // task-selection transition is ignored — not a later explicit HOME swipe.
         Class<?> task = cls("com.miui.home.recents.views.TaskView");
         for (Method m : task.getDeclaredMethods()) {
             if (!m.getName().equals("launchTask")) continue;
             hook(m).intercept(chain -> {
                 launchingAt = SystemClock.uptimeMillis();
-                return chain.proceed();
+                launchGestureSeq = gestureSeq;
+                pendingLaunchFinish = true;
+                if (DEBUG) logGesture("launchTask enter (launchSeq=" + launchGestureSeq + ")");
+                try {
+                    Object result = chain.proceed();
+                    if (DEBUG) logGesture("launchTask completed (launchSeq=" + launchGestureSeq + ")");
+                    return result;
+                } catch (Throwable t) {
+                    pendingLaunchFinish = false;
+                    if (DEBUG) logGesture("launchTask failed: " + t.getClass().getSimpleName());
+                    throw t;
+                }
             });
         }
         // recents asked for by a key or shortcut, with no gesture: leave the Launcher in front for it
@@ -648,11 +716,19 @@ public class Module extends XposedModule {
         }
     }
 
+    /**
+     * True while HOME hand-off must ignore the current Recents task-selection transition.
+     * Cleared when a newer navigation gesture starts ({@code gestureSeq > launchGestureSeq}).
+     */
+    private static boolean suppressForTaskLaunch() {
+        return launchGestureSeq >= 0 && gestureSeq <= launchGestureSeq;
+    }
+
     /** True when MiuiHome's Launcher is in front with nothing of its own going on. */
     private static boolean idleInFront(Activity a) {
         long now = SystemClock.uptimeMillis();
         if (!launcherResumed || a.isDestroyed() || touching || animatingNow() || prewarming
-                || now - launchingAt < 2500 || now - recentsAt < 1500) return false;
+                || suppressForTaskLaunch() || now - recentsAt < 1500) return false;
         String home = currentHome();
         if (!proxyModeWith(home)) return false;
         PowerManager pm = (PowerManager) a.getSystemService(Context.POWER_SERVICE);
@@ -673,7 +749,13 @@ public class Module extends XposedModule {
     }
 
     private void leaveIfIdle(Activity a, String reason) {
-        if (idleInFront(a)) openRealHome(reason);
+        if (idleInFront(a)) {
+            openRealHome(reason);
+        } else if (DEBUG) {
+            logGesture("leaveIfIdle(" + reason + ") skipped (idle=false"
+                    + ", taskLaunch=" + suppressForTaskLaunch()
+                    + ", touching=" + touching + ", animating=" + animatingNow() + ")");
+        }
     }
 
     /** MiuiHome's own desktop must not show; only its recents UI is wanted. */
