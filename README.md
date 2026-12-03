@@ -65,7 +65,7 @@ adb shell settings put global force_fsg_nav_bar 1
 
 ## Build
 
-Needs a JDK (17 or newer) and the Android SDK with build-tools 36.0.0 and platform android-36 under `~/Android/Sdk`.
+Needs a JDK (17 or newer) and the Android SDK with build-tools 36.0.0 under `~/Android/Sdk`. The build uses `platforms/android-36` when present and otherwise the newest installed platform; set `ANDROID_PLATFORM` to force a version.
 
 ```bash
 ./build.sh
@@ -83,9 +83,9 @@ The module runs in two places.
 
 **Inside MiuiHome** (`Module.java`):
 - Makes MiuiHome believe it is still the default home, so it builds its gesture windows and keeps its Launcher activity.
-- Hides MiuiHome's own desktop and shows a picture of your launcher's home screen in its place. The picture copies the fade and zoom MiuiHome applies to its hidden desktop, so it moves as the stock home screen does.
+- Hides MiuiHome's own desktop on launcher-change and resume events (no per-frame listener) and shows a picture of your launcher's home screen in its place. The picture copies the fade and zoom MiuiHome applies to its hidden desktop, so it moves as the stock home screen does.
 - Replaces the close-animation target with a floating icon cut from that picture, placed where the app's icon sits in your launcher.
-- Hands the screen back to your launcher after each gesture, behind a cover showing the same picture, with a window transition that jumps straight to its end state (`InstantTransition.java`).
+- Hands the screen back to your launcher at the earliest safe moment: the original `setWindowAnimType()` finishes first, then a single HOME request per gesture is issued (a new gesture or a lost launch is still recovered, see `openRealHome`). The swap carries a window transition that jumps straight to its end state (`InstantTransition.java`).
 - Passes touches made during a hand-over on to your launcher, so none are lost.
 
 **Inside your launcher** (`IconSync.java`):

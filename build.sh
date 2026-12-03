@@ -3,7 +3,14 @@ set -e
 cd "$(dirname "$0")"
 SDK=${ANDROID_HOME:-$HOME/Android/Sdk}
 BT=$SDK/build-tools/36.0.0
-PLAT=$SDK/platforms/android-36/android.jar
+PLATVER=${ANDROID_PLATFORM:-36}
+PLAT=$SDK/platforms/android-$PLATVER/android.jar
+# android-36 may not be present on this machine; fall back to the newest installed platform.
+if [ ! -f "$PLAT" ]; then
+  newest=$(ls -d "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1)
+  if [ -n "$newest" ]; then PLAT="$newest"; fi
+fi
+if [ ! -f "$PLAT" ]; then echo "android.jar not found under $SDK/platforms" >&2; exit 1; fi
 rm -rf build && mkdir -p build/classes build/dex build/stubs
 # stand-ins for hidden framework classes: compiled against, never packaged
 javac --release 17 -Xlint:-options -cp $PLAT -d build/stubs $(find stubs -name '*.java')

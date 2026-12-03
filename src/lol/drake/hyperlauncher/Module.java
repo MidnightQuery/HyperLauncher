@@ -53,20 +53,23 @@ public class Module extends XposedModule {
     private static final Object[] TRUE_ARG = {true};
 
     /** Set true (e.g. via ag_debug setting) to enable per-gesture diagnostic logging. */
-    private static volatile boolean DEBUG = false;
+    static volatile boolean DEBUG = false;
 
-    // cached reflection — looked up once
+    // cached reflection - looked up once
     private static Method cachedCurrentApplication;
     private static Method cachedSetDisableStartingWindow;
+    /** View.setTransitionAlpha, resolved lazily once (null when the build lacks it). */
+    private static volatile Method setTransitionAlpha;
+    /** Whether setTransitionAlpha has been looked up, so a missing method is not retried per resume. */
+    private static volatile boolean setTransitionAlphaLooked;
 
-    // gesture state
     private static volatile String lastAnimType;
     private static volatile boolean touching;
+    private static volatile boolean homeGesture;
     private static volatile boolean animating;
     private static volatile long animAt;
     private static volatile long springAt;
     private static volatile boolean settled = true;
-    private static volatile boolean homeGesture;
     private static volatile int gestureSeq;
     private static volatile long gestureDownAt;
     private static volatile long gestureUpAt;
@@ -98,17 +101,31 @@ public class Module extends XposedModule {
     private static volatile boolean prewarming;
     private static boolean coldGesture;
     private static float gestureX, gestureY;
+    private static volatile boolean foregroundIsHomeCache;
+    private static volatile long foregroundIsHomeAt = Long.MIN_VALUE;
+    private static final long FOREGROUND_TTL_MS = 400;
     private static Method getLauncher;
     private static boolean prewarmArmed;
     private static volatile long broughtFrontAt;
 
     // hand-off to the real launcher
     private static long lastHomeStart;
+    /**
+     * A HOME request belongs to the gesture sequence that produced it. One gesture asks for HOME
+     * several times (setWindowAnimType, finishTransition, rest checks); only the first is issued.
+     * A newer gesture, a failed launch, or a watchdog retry clears the marker, so the module can never
+     * stay "pending" forever.
+     */
+    private static volatile int homeReqSeq = -1;
+    /** When the current HOME request was submitted, to tell an in-flight hand-over from a settled one. */
+    private static volatile long homeReqSubmittedAt;
+    /** Gesture seq of the single watchdog retry a submitted HOME request is allowed. */
+    private static volatile int homeRetrySeq = -1;
+    private static final long HOME_WATCHDOG_MS = 900;
     private static volatile long homeChangedAt;
     private static boolean watching;
-    /** Generation counter incremented on every homeChangedAt update; hideDesktop checks this. */
+    /** Counter bumped when the default home changes; diagnostics only. */
     private static volatile int homeGen;
-
     // reflection
     private static Class<?> overviewObserver;
     private static Method currentDefaultHome;
@@ -117,8 +134,9 @@ public class Module extends XposedModule {
     private static Object overviewState;
     private static Object overviewWindowState;
     private static Object normalState;
-    private static volatile String homeCache;
     private static volatile long homeCacheAt;
+    /** Resolved default HOME component, reused by openRealHome() until the default home changes. */
+    private static volatile ComponentName homeComponentCache;
 
     private static Object instant;
     private static Method withRemoteTransition;
@@ -132,7 +150,7 @@ public class Module extends XposedModule {
     private static final long[] REST_DELAYS = {120, 280, 480, 800};
     private static volatile int restCheckSeq;
 
-    // pre-allocated wallpaper param — created once after hookWallpaperZoom resolves the constructor
+    // pre-allocated wallpaper param - created once after hookWallpaperZoom resolves the constructor
     private static Object wallpaperParamRest;
 
     @Override
@@ -286,8 +304,10 @@ public class Module extends XposedModule {
         Class<?> animType = cls("com.miui.home.recents.util.RectFSpringAnim$AnimType");
         hook(nav.getDeclaredMethod("setWindowAnimType", animType)).intercept(chain -> {
             Object t = chain.getArg(0);
+            boolean launchHome = false;
+            String type = null;
             if (t != null) {
-                String type = t.toString();
+                type = t.toString();
                 long now = SystemClock.uptimeMillis();
                 lastAnimType = type;
                 animating = true;
@@ -301,11 +321,18 @@ public class Module extends XposedModule {
                         if (DEBUG) logGesture("setWindowAnimType(" + type + ") suppressed: task-launch"
                                 + " (launchSeq=" + launchGestureSeq + ", +" + (now - launchingAt) + "ms)");
                     } else {
-                        openRealHome("setWindowAnimType:" + type);
+                        launchHome = true;
                     }
                 }
             }
-            return chain.proceed();
+            // Let Xiaomi finish its own gesture-animation state handling first; launching HOME before it
+            // returns sets up two transitions for the same frame and makes them contend.
+            Object r = chain.proceed();
+            if (launchHome) {
+                trace("CLOSE_TO_HOME detected, opening real home after original");
+                openRealHome("setWindowAnimType:" + type);
+            }
+            return r;
         });
         // MiuiHome runs its home-screen gesture (entering recents on swipe-and-hold from home)
         // only when its own Launcher is on top.
@@ -322,11 +349,18 @@ public class Module extends XposedModule {
         hook(nav.getDeclaredMethod("onTouchEvent", MotionEvent.class)).intercept(chain -> {
             MotionEvent ev = (MotionEvent) chain.getArg(0);
             int a = ev.getActionMasked();
-            if (a == MotionEvent.ACTION_DOWN) {
+            boolean down = a == MotionEvent.ACTION_DOWN;
+            // Only binder-free bookkeeping here. isLauncherOnTop() reads homeGesture while the original
+            // handler runs below, so it must be set before proceed(); the foreground lookup is answered
+            // from the cache below (at most one getRunningTasks, and only when the cache is stale).
+            coldGesture = false;
+            if (down) {
                 gestureSeq++;
                 gestureDownAt = SystemClock.uptimeMillis();
                 gestureUpAt = 0;
                 touching = true;
+                gestureX = ev.getRawX();
+                gestureY = ev.getRawY();
                 // A new navigation gesture is independent of any prior Recents task launch.
                 if (launchGestureSeq >= 0 && gestureSeq > launchGestureSeq) {
                     if (DEBUG) logGesture("touch DOWN: lifted task-launch suppress (was launchSeq="
@@ -335,37 +369,47 @@ public class Module extends XposedModule {
                 } else if (DEBUG) {
                     logGesture("touch DOWN");
                 }
-                boolean proxy = proxyMode();
-                boolean atHome = proxy && foregroundIsHomeWith(currentHome());
-                homeGesture = atHome && ownLauncher() != null;
-                if (homeGesture) bringOwnLauncherFront();
-                coldGesture = proxy && !atHome && ownLauncher() == null;
-                gestureX = ev.getRawX();
-                gestureY = ev.getRawY();
-            } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
-                touching = false;
-                gestureUpAt = SystemClock.uptimeMillis();
-                if (DEBUG) logGesture("touch " + (a == MotionEvent.ACTION_UP ? "UP" : "CANCEL")
-                        + " (homeGesture=" + homeGesture + ", cold=" + coldGesture + ")");
-                if (homeGesture) {
-                    scheduleRestCheck();
-                }
-                // Right after MiuiHome restarts its Launcher does not exist yet, and this first swipe cannot
-                // be animated. It must still do what was asked: an upward swipe goes home.
-                float up = gestureY - ev.getRawY();
-                if (coldGesture && a == MotionEvent.ACTION_UP && up > 250 && up > Math.abs(ev.getRawX() - gestureX)) {
-                    main.postDelayed(() -> {
-                        String home = currentHome();
-                        if (!foregroundIsHomeWith(home) && !animatingNow()) openRealHome("coldGesture");
-                    }, 150);
-                }
-                coldGesture = false;
+                // One currentHome() evaluation per gesture: reuse the package for the proxy check and
+                // the foreground cache lookup instead of resolving the default home three times.
+                String home = currentHome();
+                long t = DEBUG ? SystemClock.elapsedRealtimeNanos() : 0;
+                boolean proxy = proxyModeWith(home);
+                boolean hasLauncher = proxy && ownLauncher() != null;
+                homeGesture = proxy && hasLauncher && foregroundIsHomeCached(home);
+                coldGesture = proxy && !homeGesture && !hasLauncher;
+                if (DEBUG) Log.d(TAG, "[perf g#" + gestureSeq + "] foreground check ns="
+                        + (SystemClock.elapsedRealtimeNanos() - t));
             }
-            return chain.proceed();
+            trace("original onTouchEvent enter");
+            Object r = chain.proceed();
+            if (down) {
+                // Bringing MiuiHome's own Launcher in front must not sit in front of the original handler.
+                if (homeGesture) bringOwnLauncherFront();
+            } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                afterTouchUp(ev);
+            }
+            return r;
         });
     }
 
-    /** True while a gesture is being animated or any of MiuiHome's window animations is still moving. */
+    private void afterTouchUp(MotionEvent ev) {
+        touching = false;
+        gestureUpAt = SystemClock.uptimeMillis();
+        if (DEBUG) logGesture("touch " + (ev.getActionMasked() == MotionEvent.ACTION_UP ? "UP" : "CANCEL")
+                + " (homeGesture=" + homeGesture + ", cold=" + coldGesture + ")");
+        if (homeGesture) scheduleRestCheck();
+        // Right after MiuiHome restarts its Launcher does not exist yet, and this first swipe cannot
+        // be animated. It must still do what was asked: an upward swipe goes home.
+        float rise = gestureY - ev.getRawY();
+        if (coldGesture && ev.getActionMasked() == MotionEvent.ACTION_UP && rise > 250
+                && rise > Math.abs(ev.getRawX() - gestureX)) {
+            main.postDelayed(() -> {
+                String home = currentHome();
+                if (!foregroundIsHomeWith(home) && !animatingNow()) openRealHome("coldGesture");
+            }, 150);
+        }
+        coldGesture = false;
+    }
     private static boolean animatingNow() {
         long now = SystemClock.uptimeMillis();
         return (animating && now - animAt < 3000) || now - springAt < 150;
@@ -378,7 +422,9 @@ public class Module extends XposedModule {
                 boolean.class, boolean.class, boolean.class, int.class);
         hook(finish).intercept(chain -> {
             settled = true;
+            trace("original finishTransition enter");
             Object r = chain.proceed();
+            trace("original finishTransition done");
             String type = lastAnimType;
             boolean toHome = (Boolean) chain.getArg(0);
             boolean arg1 = (Boolean) chain.getArg(1);
@@ -429,6 +475,7 @@ public class Module extends XposedModule {
 
         hook(bl.getDeclaredMethod("onResume")).intercept(chain -> {
             Object r = chain.proceed();
+            trace("BaseLauncher.onResume");
             Activity a = (Activity) chain.getThisObject();
             launcherResumed = true;
             // Reuse WeakReference if the Activity instance is the same
@@ -436,13 +483,17 @@ public class Module extends XposedModule {
                 launcherRef = new WeakReference<>(a);
             }
             hideDesktop(a);
-            if (DEBUG) logGesture("BaseLauncher.onResume(prewarming=" + prewarming + ", homeGesture=" + homeGesture + ")");
+            // MiuiHome Launcher just became the top activity: the real launcher is no longer in front.
+            noteForegroundOther();
             if (prewarming) {
                 prewarming = false;
                 a.getWindow().getDecorView().post(() -> openRealHome("prewarm"));
-            } else if (!homeGesture) {
-                // in front with no gesture behind it: an app above it closed. Nothing of its own to show.
-                // Event-driven idle check replaces the old polling watchdog.
+            } else if (!touching && !homeHandoverInFlight()) {
+                // Launcher resumed with no finger down and no hand-over still pending: any earlier HOME
+                // request has settled, so clear the marker and, if the Launcher is idle in front, hand back
+                // to the real home (an app above it closed). While a hand-over is in flight this must not
+                // run, or a second HOME could compete with the one being animated.
+                homeReqSeq = -1;
                 a.getWindow().getDecorView().postDelayed(() -> leaveIfIdle(a, "onResume-idle"), 150);
             }
             return r;
@@ -451,6 +502,9 @@ public class Module extends XposedModule {
             animating = false;
             launcherResumed = false;
             homeGesture = false;
+            // MiuiHome is leaving the foreground: an app or the real launcher is taking over. Force
+            // the next gesture's foreground check to re-query instead of trusting a stale cache.
+            foregroundIsHomeAt = Long.MIN_VALUE;
             return chain.proceed();
         });
     }
@@ -472,9 +526,9 @@ public class Module extends XposedModule {
             }
             return r;
         });
-        // Opening a task from Recents passes through the same OVERVIEW→NORMAL state change as
+        // Opening a task from Recents passes through the same OVERVIEW to NORMAL state change as
         // closing Recents to home. Bind suppression to the current gestureSeq so only that
-        // task-selection transition is ignored — not a later explicit HOME swipe.
+        // task-selection transition is ignored - not a later explicit HOME swipe.
         Class<?> task = cls("com.miui.home.recents.views.TaskView");
         for (Method m : task.getDeclaredMethods()) {
             if (!m.getName().equals("launchTask")) continue;
@@ -482,6 +536,9 @@ public class Module extends XposedModule {
                 launchingAt = SystemClock.uptimeMillis();
                 launchGestureSeq = gestureSeq;
                 pendingLaunchFinish = true;
+                // An app launch takes the foreground away from the real launcher; the next gesture must
+                // re-query rather than trust the previous home-foreground snapshot.
+                noteForegroundOther();
                 if (DEBUG) logGesture("launchTask enter (launchSeq=" + launchGestureSeq + ")");
                 try {
                     Object result = chain.proceed();
@@ -524,7 +581,12 @@ public class Module extends XposedModule {
         hook(overviewObserver.getDeclaredMethod("updateOverviewTargets")).intercept(chain -> {
             homeChangedAt = SystemClock.uptimeMillis();
             homeCacheAt = 0;
+            homeComponentCache = null;
             homeGen++;
+            // Default HOME changed: re-apply the desktop alpha now, on this event, instead of on every
+            // pre-draw frame (the old listener did the same work once per homeGen change anyway).
+            Activity a = launcherRef.get();
+            if (a != null) applyDesktopAlpha(a);
             watchGestureSetting();
             schedulePrewarm();
             return chain.proceed();
@@ -543,8 +605,11 @@ public class Module extends XposedModule {
         }
         if (upd == null) throw new NoSuchMethodException("RectFSpringAnim.onUpdate");
         hook(upd).intercept(chain -> {
+            // Hot path (every animation frame). Do nothing unless a gesture animation is still settling,
+            // and never add a second clock read or a log call here: just stamp the last spring tick.
+            if (settled) return chain.proceed();
             Object r = chain.proceed();
-            if (!settled) springAt = SystemClock.uptimeMillis();
+            springAt = SystemClock.uptimeMillis();
             return r;
         });
     }
@@ -598,18 +663,23 @@ public class Module extends XposedModule {
 
     /** The default home's package, or null when it cannot be told. */
     private static String currentHome() {
+        ComponentName cn = currentComponent();
+        return cn == null ? null : cn.getPackageName();
+    }
+
+    /** The default HOME component. Resolved once; the caller must refresh the cache when the default home changes. */
+    private static ComponentName currentComponent() {
         long now = SystemClock.uptimeMillis();
-        if (now - homeCacheAt < 1500) return homeCache;
-        String home = null;
+        if (now - homeCacheAt < 1500) return homeComponentCache;
+        ComponentName cn = null;
         try {
-            ComponentName cn = (ComponentName) currentDefaultHome.invoke(null);
-            home = cn == null ? null : cn.getPackageName();
+            cn = (ComponentName) currentDefaultHome.invoke(null);
         } catch (Throwable t) {
             // unknown
         }
-        homeCache = home;
+        homeComponentCache = cn;
         homeCacheAt = now;
-        return home;
+        return cn;
     }
 
     /** True while another launcher is the default home and MiuiHome only hosts gestures and recents. */
@@ -663,7 +733,7 @@ public class Module extends XposedModule {
             return;
         }
         if (animatingNow()) {
-            // Not rested yet — try the next delay
+            // Not rested yet - try the next delay
             scheduleRestCheckAt(seq, index + 1);
             return;
         }
@@ -717,6 +787,34 @@ public class Module extends XposedModule {
     }
 
     /**
+     * Cached foreground check for the gesture critical path. MiuiHome's own lifecycle and navigation
+     * events refresh the cache (see noteForegroundHome / noteForegroundOther), so one gesture start
+     * costs at most one Binder query, and a burst of consecutive gestures costs none. A missing or
+     * expired entry is not guessed from: it is answered with NO, which only skips the home-screen
+     * twist, never a HOME swipe itself.
+     */
+    private static boolean foregroundIsHomeCached(String home) {
+        if (home == null || !proxyModeWith(home)) return false;
+        long now = SystemClock.uptimeMillis();
+        if (now - foregroundIsHomeAt <= FOREGROUND_TTL_MS) return foregroundIsHomeCache;
+        boolean atHome = foregroundIsHomeWith(home);
+        foregroundIsHomeCache = atHome;
+        foregroundIsHomeAt = SystemClock.uptimeMillis();
+        return atHome;
+    }
+
+    /** The real home screen is (or is about to be) on top: remember it for the next gesture. */
+    private static void noteForegroundHome() {
+        foregroundIsHomeCache = true;
+        foregroundIsHomeAt = SystemClock.uptimeMillis();
+    }
+
+    /** Something else took the foreground (MiuiHome's own Launcher, Recents, an app). */
+    private static void noteForegroundOther() {
+        foregroundIsHomeCache = false;
+        foregroundIsHomeAt = SystemClock.uptimeMillis();
+    }
+    /**
      * True while HOME hand-off must ignore the current Recents task-selection transition.
      * Cleared when a newer navigation gesture starts ({@code gestureSeq > launchGestureSeq}).
      */
@@ -758,39 +856,40 @@ public class Module extends XposedModule {
         }
     }
 
-    /** MiuiHome's own desktop must not show; only its recents UI is wanted. */
+    /** MiuiHome own desktop must not show; only its recents UI is wanted. */
     private static void hideDesktop(Activity a) {
+        applyDesktopAlpha(a);
+    }
+
+    /**
+     * Applies the desktop alpha for the current default-home state. Called only on events that can
+     * change that state: Launcher resume, onResume-idle checks and a default-home change. No per-frame
+     * listener, no polling, and no retained view: the view is re-BOUND every call so a recreated
+     * activity or re-inflated desktop is handled correctly.
+     */
+    private static void applyDesktopAlpha(Activity a) {
+        if (a == null) return;
         int id = a.getResources().getIdentifier("shortcut_menu_layer", "id", a.getPackageName());
-        View v = id == 0 ? null : a.findViewById(id);
-        if (v == null || v.getTag(id) != null) return;
-        v.setTag(id, Boolean.TRUE);
-        Method transitionAlpha;
-        try {
-            transitionAlpha = View.class.getMethod("setTransitionAlpha", float.class);
-        } catch (Throwable t) {
-            transitionAlpha = null;
-        }
-        final Method ta = transitionAlpha;
-        boolean[] hidden = {false};
-        /** Track the homeGen we last evaluated so we only re-check proxyMode when it changes. */
-        int[] lastGen = {-1};
-        v.getViewTreeObserver().addOnPreDrawListener(() -> {
-            int gen = homeGen;
-            if (gen != lastGen[0]) {
-                lastGen[0] = gen;
-                boolean proxy = proxyMode();
-                if (proxy != hidden[0]) {
-                    hidden[0] = proxy;
-                    try {
-                        if (ta != null) ta.invoke(v, proxy ? 0f : 1f);
-                        else v.setAlpha(proxy ? 0f : 1f);
-                    } catch (Throwable t) {
-                        v.setAlpha(proxy ? 0f : 1f);
-                    }
-                }
+        if (id == 0) return;
+        View v = a.findViewById(id);
+        if (v == null) return;
+        Method ta = setTransitionAlpha;
+        if (!setTransitionAlphaLooked) {
+            setTransitionAlphaLooked = true;
+            try {
+                ta = View.class.getMethod("setTransitionAlpha", float.class);
+            } catch (Throwable t) {
+                ta = null;
             }
-            return true;
-        });
+            setTransitionAlpha = ta;
+        }
+        float alpha = proxyMode() ? 0f : 1f;
+        try {
+            if (ta != null && v.getAlpha() != alpha) ta.invoke(v, alpha);
+            else v.setAlpha(alpha);
+        } catch (Throwable t) {
+            v.setAlpha(alpha);
+        }
     }
 
     // ---------------------------------------------------------------- getting home
@@ -824,6 +923,9 @@ public class Module extends XposedModule {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION);
             prewarming = true;
             app.startActivity(home, noAnimation(app).toBundle());
+            // Prewarm brings MiuiHome's Launcher to the front while unseen; the real launcher is no
+            // longer the foreground activity, so the next gesture must re-query.
+            noteForegroundOther();
             main.postDelayed(() -> prewarming = false, 3000);
         } catch (Throwable t) {
             prewarming = false;
@@ -875,38 +977,100 @@ public class Module extends XposedModule {
         Log.i(TAG, "[g#" + gestureSeq + (dt >= 0 ? " +" + dt + "ms" : "") + "] " + msg);
     }
 
+    /**
+     * Lightweight trace point: only active under ag_debug, never a path-length-dependent call.
+     * Includes the gesture seq and thread name so it is clear which gesture a trace line belongs to.
+     */
+    static void trace(String msg) {
+        if (!DEBUG) return;
+        Log.d(TAG, "[tr g#" + gestureSeq + "/" + Thread.currentThread().getName() + "] " + msg);
+    }
+
     private void openRealHome(String reason) {
+        trace("openRealHome(" + reason + ") enter");
+        Application app = currentApplication();
+        // Use the cached component only while it still matches the current default home; refresh it
+        // otherwise (default launcher changed without an updateOverviewTargets callback).
         String home = currentHome();
-        if (!"prewarm".equals(reason) && foregroundIsHomeWith(home)) {
-            if (DEBUG) logGesture("openRealHome(" + reason + ") skipped: real home already foreground");
+        ComponentName cn = homeComponentCache;
+        if (app == null || cn == null || home == null || !home.equals(cn.getPackageName())) {
+            cn = currentComponent();
+        }
+        if (app == null || cn == null || MIUI_HOME.equals(cn.getPackageName())
+                || isSetupOrResolver(cn.getPackageName())) {
+            if (DEBUG) logGesture("openRealHome(" + reason + ") aborted: home=" + cn);
             return;
         }
+        // A HOME request belongs to one gesture. Asking again for the same gesture would start a second
+        // competing activity launch, but a genuinely new gesture (or a broken previous one) must get
+        // through. The watchdog clears the marker if the submitted launch never reaches the launcher.
+        final boolean gestureScoped = !"prewarm".equals(reason) && !"homeRetry".equals(reason);
+        final int seq = gestureSeq;
         synchronized (Module.class) {
             long now = SystemClock.uptimeMillis();
-            if (now - lastHomeStart < DEDUPE_MS) {
-                if (DEBUG) logGesture("openRealHome(" + reason + ") deduped");
+            if (gestureScoped && homeReqSeq == seq) {
+                if (DEBUG) logGesture("openRealHome(" + reason + ") deduped (gesture g#" + seq + ")");
+                return;
+            }
+            if (!gestureScoped && now - lastHomeStart < DEDUPE_MS) {
+                if (DEBUG) logGesture("openRealHome(" + reason + ") deduped (cooldown)");
                 return;
             }
             lastHomeStart = now;
+            if (gestureScoped) {
+                homeReqSeq = seq;
+                homeReqSubmittedAt = now;
+            }
         }
         try {
-            Application app = currentApplication();
-            homeCacheAt = 0;
-            ComponentName cn = (ComponentName) currentDefaultHome.invoke(null);
-            if (app == null || cn == null || MIUI_HOME.equals(cn.getPackageName())
-                    || isSetupOrResolver(cn.getPackageName())) {
-                if (DEBUG) logGesture("openRealHome(" + reason + ") aborted: home=" + cn);
-                return;
-            }
             Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
                     .setComponent(cn)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
                             | Intent.FLAG_ACTIVITY_NO_ANIMATION);
             if (DEBUG) logGesture("openRealHome(" + reason + ") -> startActivity(" + cn.flattenToShortString() + ")");
+            trace("startActivity invoked");
             app.startActivity(i, noAnimation(app).toBundle());
+            trace("startActivity returned");
+            // We just asked the real launcher to come front: the next gesture's cached foreground check
+            // is answered without a Binder call.
+            noteForegroundHome();
+            if (gestureScoped) scheduleHomeHandoverCheck(seq);
         } catch (Throwable t) {
+            // Never leave this gesture marked as pending: let a later call retry it.
+            synchronized (Module.class) { if (homeReqSeq == seq) { homeReqSeq = -1; homeReqSubmittedAt = 0; } }
             log(Log.ERROR, TAG, "openRealHome(" + reason + ") failed", t);
         }
+    }
+
+    /**
+     * True while a submitted HOME request may still be taking effect. Used so a Launcher resume caused by
+     * our own hand-over is not mistaken for an idle resume (which would drop the request marker and let a
+     * same-gesture finishTransition launch HOME again).
+     */
+    private static boolean homeHandoverInFlight() {
+        return homeReqSeq >= 0
+                && SystemClock.uptimeMillis() - homeReqSubmittedAt < HOME_WATCHDOG_MS;
+    }
+
+    /**
+     * If MiuiHome's Launcher is still the resumed activity a moment after a HOME request was submitted,
+     * the request was swallowed (transition contention, keyguard, a jammed system). Retry it once for that
+     * same gesture. A newer gesture, a completed hand-over (Launcher paused) or an already-retried gesture
+     * all make this a no-op, so it cannot loop.
+     */
+    private void scheduleHomeHandoverCheck(int seq) {
+        main.postDelayed(() -> {
+            if (homeReqSeq != seq || !launcherResumed || touching || prewarming) return;
+            trace("home hand-over not observed, retrying g#" + seq);
+            synchronized (Module.class) {
+                if (homeReqSeq != seq || !launcherResumed) return;
+                homeReqSeq = -1;
+                homeReqSubmittedAt = 0;
+            }
+            if (homeRetrySeq == seq) return;
+            homeRetrySeq = seq;
+            openRealHome("homeRetry");
+        }, HOME_WATCHDOG_MS);
     }
 
     // ---------------------------------------------------------------- gesture setting
