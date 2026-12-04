@@ -79,12 +79,11 @@ GitHub Actions builds every push and pull request and uploads the APK as an arti
 
 ## How it works
 
-The module runs in two places.
+The module runs in one place: inside the system launcher.
 
 **Inside MiuiHome** (`Module.java`):
 - Makes MiuiHome believe it is still the default home, so it builds its gesture windows and keeps its Launcher activity.
-- Hides MiuiHome's own desktop on launcher-change and resume events (no per-frame listener) and shows a picture of your launcher's home screen in its place. The picture copies the fade and zoom MiuiHome applies to its hidden desktop, so it moves as the stock home screen does.
-- Replaces the close-animation target with a floating icon cut from that picture, placed where the app's icon sits in your launcher.
+- Hides MiuiHome's own desktop on launcher-change and resume events (no per-frame listener), so only its recents UI is visible when it comes to the foreground.
 - Keeps three navigation operations separate, because each has its own end state: **entering Recents**, **dismissing Recents**, and **returning HOME**. A gesture records which one it is, and every later decision reads that record:
   - a Recents gesture never triggers a HOME hand-over;
   - `checkAndLauncherHome()` runs Xiaomi's own method instead of starting a competing HOME transition, so a swipe into Recents shows the native transition rather than the wallpaper;
@@ -93,11 +92,6 @@ The module runs in two places.
 - Hands the screen back to your launcher only after positive evidence, and keeps it recoverable: a HOME request is a lifecycle (`requested` → `submitted` → `relinquished`/`settled`/`timed out`) rather than "startActivity returned". A swallowed request is retried once, a timed-out one never blocks the next gesture, and unknown foreground state never launches anything.
 - Lets the system animate the real HOME hand-over by default, so the launcher's starting window covers a delayed transition (`ag_transition=1` opts back into the instant swap); MiuiHome's own activation still uses the instant swap.
 - Passes touches made during a hand-over on to your launcher, so none are lost.
-
-**Inside your launcher** (`IconSync.java`):
-- Scans the view tree for app icons and reports their positions, with a picture of the home screen, to MiuiHome over a `Messenger`. MiuiHome only accepts messages from the current default launcher's uid.
-- Intercepts app launches from icons and hands them to MiuiHome, which plays its own open animation from that icon. If MiuiHome does not answer, the launcher opens the app itself.
-- Suppresses its own entrance animation when it is brought back after a gesture.
 
 ## Known differences from stock
 
@@ -129,14 +123,14 @@ These global settings are written with the system launcher's permissions:
 ```
 AndroidManifest.xml
 build.sh
+build.ps1               Windows build script (same inputs/outputs as build.sh)
 libs/                 libxposed API jars
 meta/META-INF/xposed/ module entry point, API level, scope
 res/                  strings
 src/lol/drake/hyperlauncher/
     MainActivity.java      the setup screen
     Status.java            how the setup screen asks the hooked processes what state they are in
-    Module.java            MiuiHome side
-    IconSync.java          launcher side, and the link between the two
+    Module.java            MiuiHome-side hooks (gesture tracking, recents lifecycle, HOME hand-over)
     InstantTransition.java window transition that goes straight to its end state
 stubs/                compile-only stand-ins for hidden framework classes
 tools/                test scripts
