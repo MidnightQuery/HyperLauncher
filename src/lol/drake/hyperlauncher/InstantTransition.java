@@ -14,9 +14,10 @@ import java.util.List;
 /**
  * A window transition that goes straight to its end state.
  *
- * Swapping between MiuiHome's Launcher and the real default launcher must not slide or flash.
- * The system's own handler still slides the outgoing home screen for a frame even when asked for no
- * animation, so these swaps bring their own transition, which jumps straight to the end and finishes.
+ * Used only for swaps the module performs itself: MiuiHome activating its own Launcher, and (when
+ * {@code ag_transition=1}) the hand-over to the real default launcher. It is never attached to a
+ * Recents transition - Xiaomi's own RecentsAnimation must keep its gesture, which is why the module
+ * no longer starts a HOME activity while a Recents transition is being prepared.
  */
 final class InstantTransition extends IRemoteTransition.Stub {
     private static final int OPEN = 1, CLOSE = 2, TO_FRONT = 3, TO_BACK = 4;
@@ -34,9 +35,14 @@ final class InstantTransition extends IRemoteTransition.Stub {
         if (getChanges == null) {
             try {
                 getChanges = info.getClass().getMethod("getChanges");
+            } catch (Throwable e) {
+                Log.w(Module.TAG, "instant transition: reflect TransitionInfo.getChanges", e);
+            }
+            // Optional: a missing releaseAllSurfaces only means the surfaces go with the object.
+            try {
                 release = info.getClass().getMethod("releaseAllSurfaces");
             } catch (Throwable e) {
-                Log.w(Module.TAG, "instant transition: reflect TransitionInfo", e);
+                release = null;
             }
         }
         try {
