@@ -282,11 +282,19 @@ public final class MainActivity extends Activity {
                     () -> restart(SYSTEM_LAUNCHER, "the system launcher")));
         } else {
             String hooks = system.getString("hooks", "");
+            String missing = system.getString("hooksMissing", "");
             String[] n = hooks.split("/");
             boolean all = n.length == 2 && n[0].equals(n[1]);
-            out.add(new Item(all ? OK : BAD, "System launcher", all ? "Module running, all " + n[0] + " hook groups in place."
-                    : "Module running, but only " + hooks + " hook groups took. This HyperOS build may not be supported.",
-                    null, null));
+            String detail;
+            if (all) {
+                detail = "Module running, all " + n[0] + " hook groups in place.";
+            } else if (!missing.isEmpty()) {
+                detail = "Module running, " + hooks + " hook groups took. Missing: " + missing + ".";
+            } else {
+                detail = "Module running, but only " + hooks + " hook groups took. "
+                        + "This HyperOS build may not be supported.";
+            }
+            out.add(new Item(all ? OK : BAD, "System launcher", detail, null, null));
         }
 
         if (!thirdParty) {

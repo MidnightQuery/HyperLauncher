@@ -60,6 +60,8 @@ public class Module extends XposedModule {
     private static volatile long springAt;
     private static volatile boolean settled = true;
     private static volatile boolean homeGesture;
+    /** True while MiuiHome's Recents surface reports visible insets; diagnostics only. */
+    private static volatile boolean recentsVisible;
     private static volatile int gestureSeq;
     private static volatile long gestureDownAt;
     private static volatile long gestureUpAt;
@@ -67,7 +69,15 @@ public class Module extends XposedModule {
     // MiuiHome's launcher
     private static volatile boolean launcherResumed;
     private static WeakReference<Activity> launcherRef = new WeakReference<>(null);
+    /** Timestamp of the latest TaskView.launchTask(), for diagnostics only. */
     private static volatile long launchingAt;
+    /**
+     * gestureSeq observed when launchTask() ran. A Recents task selection is an app launch, not a
+     * way home: HOME hand-over is suppressed only while {@code gestureSeq <= launchGestureSeq}. A
+     * later ACTION_DOWN increments gestureSeq and lifts the suppress, so an immediate swipe-home
+     * after opening an app is never blocked by the previous launch. -1 means no active suppress.
+     */
+    private static volatile int launchGestureSeq = -1;
     private static volatile long recentsAt;
     private static Object stableState;
     private static volatile boolean prewarming;
@@ -98,6 +108,8 @@ public class Module extends XposedModule {
     private static boolean instantLooked;
 
     private static volatile int hooksOk, hooksAll;
+    /** Names of hook groups that did not install, so the setup screen can name them. */
+    private static final List<String> hookFailures = new java.util.ArrayList<>();
     private ClassLoader cl;
     private final Handler main = new Handler(Looper.getMainLooper());
 
@@ -120,6 +132,9 @@ public class Module extends XposedModule {
             @Override
             public void describe(android.os.Bundle b) {
                 b.putString("hooks", hooksOk + "/" + hooksAll);
+                if (!hookFailures.isEmpty()) {
+                    b.putString("hooksMissing", String.join(", ", hookFailures));
+                }
                 b.putString("home", currentHome());
                 b.putBoolean("hosting", proxyMode());
                 Application app = currentApplication();
@@ -143,18 +158,19 @@ public class Module extends XposedModule {
         int ok = 0, all = 0;
         String[] names = {"default-home flag", "launcher stays alive", "app thread", "gesture tracking",
                 "home hand-off", "launcher lifecycle", "leaving recents", "gesture setting",
-                "spring tracking", "wallpaper zoom"};
+                "spring tracking", "wallpaper zoom", "recents visibility"};
         ThrowingRunnable[] groups = {this::hookDefaultHomeFlag, this::hookFallbackHome, this::hookAppThread,
                 this::hookGestureTracking, this::hookHomeHandoff, this::hookLauncherLifecycle,
                 this::hookLeavingRecents, this::hookGestureSetting, this::hookSpringAnim,
-                this::hookWallpaperZoom};
+                this::hookWallpaperZoom, this::hookRecentsVisibility};
         for (int i = 0; i < groups.length; i++) {
             all++;
             ok += guard(names[i], groups[i]);
         }
         hooksOk = ok;
         hooksAll = all;
-        log(Log.INFO, TAG, "hooks installed: " + ok + "/" + all + " in " + MIUI_HOME);
+        log(Log.INFO, TAG, "hooks installed: " + ok + "/" + all + " in " + MIUI_HOME
+                + (hookFailures.isEmpty() ? "" : " (missing: " + String.join(", ", hookFailures) + ")"));
     }
 
     private int guard(String what, ThrowingRunnable r) {
@@ -163,6 +179,7 @@ public class Module extends XposedModule {
             return 1;
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "hook group failed: " + what, t);
+            hookFailures.add(what);
             return 0;
         }
     }
@@ -270,6 +287,14 @@ public class Module extends XposedModule {
         hook(nav.getDeclaredMethod("checkAndLauncherHome")).intercept(chain -> {
             logGesture("checkAndLauncherHome(proxy=" + proxyMode() + ")");
             if (!proxyMode()) return chain.proceed();
+            // Bringing the Launcher in front is what lets Xiaomi run its own gesture transition, so
+            // this stays. The one case it must not run is while Xiaomi is already building the
+            // Recents entry for the gesture in progress: a second transition for the same task in
+            // the same frame is what shows the wallpaper before Recents under load.
+            if (recentsEntryInProgress()) {
+                logGesture("checkAndLauncherHome skipped: recents entry in progress");
+                return null;
+            }
             bringOwnLauncherFront();
             return null;
         });
@@ -281,6 +306,8 @@ public class Module extends XposedModule {
                 gestureDownAt = SystemClock.uptimeMillis();
                 gestureUpAt = 0;
                 touching = true;
+                // A new navigation gesture is independent of any prior Recents task launch.
+                if (launchGestureSeq >= 0) launchGestureSeq = -1;
                 boolean atHome = foregroundIsHome();
                 homeGesture = atHome && ownLauncher() != null;
                 if (homeGesture) bringOwnLauncherFront();
@@ -317,6 +344,17 @@ public class Module extends XposedModule {
         return (animating && now - animAt < 3000) || now - springAt < 150;
     }
 
+    /**
+     * True while Xiaomi is building a Recents entry for the gesture in progress. Derived from the
+     * animation type Xiaomi itself reported, so no extra state has to be kept in sync. A HOME
+     * transition started from here would contend with that entry.
+     */
+    private static boolean recentsEntryInProgress() {
+        String type = lastAnimType;
+        return touching && type != null
+                && (type.startsWith("OPEN_APP") || type.startsWith("CLOSE_TO_RECENTS"));
+    }
+
     /** A finished swipe-home leaves MiuiHome's Launcher in front; hand over to the real home. */
     private void hookHomeHandoff() throws Throwable {
         Class<?> wtc = cls("com.android.systemui.shared.recents.system.WindowTransitionCompat");
@@ -331,7 +369,8 @@ public class Module extends XposedModule {
             animating = false;
             springAt = 0;
             logGesture("finishTransition(toHome=" + toHome + ", type=" + type + ")");
-            if (SystemClock.uptimeMillis() - launchingAt < 2500) {
+            if (suppressForTaskLaunch()) {
+                logGesture("finishTransition ignored: task selection, not a way home");
                 return r;
             }
             if (toHome && type != null && type.startsWith("CLOSE_TO_HOME")) {
@@ -381,6 +420,13 @@ public class Module extends XposedModule {
 
     /** Leaving recents by any route ends on MiuiHome's empty desktop; go to the real home at once. */
     private void hookLeavingRecents() throws Throwable {
+        // Resolve the state references here as well, so a failure in the lifecycle group cannot make
+        // this group fail too (one missing method must not report two broken groups).
+        Class<?> launcher = cls("com.miui.home.launcher.BaseLauncher");
+        Class<?> state = stateClass != null ? stateClass : cls("com.miui.home.launcher.LauncherState");
+        Method inState = isInState != null ? isInState : launcher.getMethod("isInState", state);
+        stateClass = state;
+        isInState = inState;
         Class<?> sm = cls("com.miui.home.launcher.LauncherStateManager");
         hook(sm.getDeclaredMethod("onStateTransitionEnd", stateClass)).intercept(chain -> {
             Object r = chain.proceed();
@@ -396,12 +442,16 @@ public class Module extends XposedModule {
             }
             return r;
         });
-        // opening a task from recents passes through the same state change; that is not a way home
+        // Opening a task from Recents passes through the same OVERVIEW→NORMAL state change as
+        // closing Recents to home. Bind the suppression to the current gestureSeq so only that
+        // task-selection transition is ignored — not a later explicit HOME swipe.
         Class<?> task = cls("com.miui.home.recents.views.TaskView");
         for (Method m : task.getDeclaredMethods()) {
             if (!m.getName().equals("launchTask")) continue;
             hook(m).intercept(chain -> {
                 launchingAt = SystemClock.uptimeMillis();
+                launchGestureSeq = gestureSeq;
+                logGesture("launchTask (launchSeq=" + launchGestureSeq + ")");
                 return chain.proceed();
             });
         }
@@ -483,6 +533,137 @@ public class Module extends XposedModule {
             }
         }
         if (hooked == 0) throw new NoSuchMethodException("wallpaper zoom");
+    }
+
+    /**
+     * Observes whether MiuiHome's Recents surface currently occupies the screen, for diagnostics. Two
+     * listener shapes exist: a method on MiuiHome's own classes taking the framework
+     * {@code ViewTreeObserver$InternalInsetsInfo}, or an anonymous implementor of the compat shim
+     * taking an {@code InternalInsetsInfoCompat} wrapper (HyperOS 3). Both are covered, and a build
+     * matching neither only warns: this group never gates a decision.
+     */
+    private void hookRecentsVisibility() throws Throwable {
+        Class<?> info = safeCls("android.view.ViewTreeObserver$InternalInsetsInfo");
+        int hooked = 0;
+        for (String owner : new String[]{"com.miui.home.recents.RecentsImpl",
+                "com.miui.home.recents.BaseRecentsImpl", "com.miui.home.recents.NavStubView",
+                "com.miui.home.recents.GestureStubView"}) {
+            Class<?> c = safeCls(owner);
+            if (c == null) continue;
+            hooked += hookInsetsListener(c);
+        }
+        // On HyperOS 3 the listener lives in an anonymous implementation of the compat interface.
+        for (String owner : new String[]{"com.miui.home.recents.NavStubView",
+                "com.miui.home.recents.GestureStubView"}) {
+            for (int i = 1; i <= 12; i++) {
+                Class<?> c = safeCls(owner + "$" + i);
+                if (c == null) continue;
+                hooked += hookInsetsListener(c);
+            }
+        }
+        if (hooked == 0) {
+            log(Log.WARN, TAG, "recents insets: no listener found (info=" + (info != null) + ")");
+        } else {
+            log(Log.INFO, TAG, "recents insets: hooked " + hooked + " listener(s)");
+        }
+    }
+
+    /** Hooks every {@code onComputeInternalInsets} on one class whose single argument is readable. */
+    private int hookInsetsListener(Class<?> c) {
+        int hooked = 0;
+        for (Method m : c.getDeclaredMethods()) {
+            if (!m.getName().equals("onComputeInternalInsets")) continue;
+            if (m.getParameterCount() != 1) continue;
+            try {
+                hook(m).intercept(chain -> {
+                    Object r = chain.proceed();
+                    Object arg = chain.getArg(0);
+                    if (arg != null) {
+                        Activity a = launcherRef == null ? null : launcherRef.get();
+                        if (a != null) hideDesktopVisible(a, insetsVisible(arg));
+                    }
+                    return r;
+                });
+                hooked++;
+            } catch (Throwable t) {
+                log(Log.WARN, TAG, "recents insets: cannot hook " + c.getName(), t);
+            }
+        }
+        return hooked;
+    }
+
+    /** Cache of "how to read a Rect out of an insets object", keyed by the argument's class. */
+    private static final java.util.Map<Class<?>, Field[]> insetsReaders = new java.util.HashMap<>();
+    private static final Field[] NO_READER = new Field[0];
+
+    /**
+     * True when the listener argument carries a non-empty visible-insets rectangle. HyperOS 3 passes a
+     * wrapper exposing no getter, so the package-private backing field is read instead. This runs on
+     * animation frames, so the route is resolved once per argument class and then reused.
+     */
+    private static boolean insetsVisible(Object info) {
+        try {
+            Class<?> k = info.getClass();
+            Field[] reader;
+            synchronized (insetsReaders) {
+                reader = insetsReaders.get(k);
+                if (reader == null) {
+                    reader = resolveInsetsReader(k);
+                    insetsReaders.put(k, reader);
+                }
+            }
+            if (reader == NO_READER) return false;
+            if (reader.length == 1) {
+                Object v = reader[0].get(info);
+                return v instanceof android.graphics.Rect && !((android.graphics.Rect) v).isEmpty();
+            }
+            Object wrapper = reader[0].get(info);
+            if (wrapper == null) return false;
+            Object v = reader[1].get(wrapper);
+            return v instanceof android.graphics.Rect && !((android.graphics.Rect) v).isEmpty();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** Records whether MiuiHome's Recents surface is currently visible; diagnostics only. */
+    private static void hideDesktopVisible(Activity a, boolean visible) {
+        recentsVisible = visible;
+    }
+
+    /**
+     * Picks how to read the visible-insets rectangle out of a listener argument. Either the argument
+     * itself has the Rect (framework {@code ViewTreeObserver$InternalInsetsInfo}), or it wraps one in a
+     * field and that type has the Rect (HyperOS 3's {@code InternalInsetsInfoCompat.info}).
+     *
+     * @return one field, or a wrapper field plus the Rect field on its type; an empty array otherwise.
+     */
+    private static Field[] resolveInsetsReader(Class<?> k) {
+        Field direct = findRectField(k);
+        if (direct != null) return new Field[]{direct};
+        for (Field f : k.getDeclaredFields()) {
+            if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+            Field inner = findRectField(f.getType());
+            if (inner == null) continue;
+            f.setAccessible(true);
+            return new Field[]{f, inner};
+        }
+        return NO_READER;
+    }
+
+    /** The {@code visibleInsets} Rect field of a class, made accessible, or null. */
+    private static Field findRectField(Class<?> k) {
+        for (String n : new String[]{"visibleInsets", "mVisibleInsets"}) {
+            try {
+                Field f = k.getDeclaredField(n);
+                if (f.getType() != android.graphics.Rect.class) continue;
+                f.setAccessible(true);
+                return f;
+            } catch (Throwable ignored) {
+                // try the next name
+            }
+        }
+        return null;
     }
 
     // ---------------------------------------------------------------- state
@@ -587,11 +768,19 @@ public class Module extends XposedModule {
         }
     }
 
+    /**
+     * True while HOME hand-off must ignore the Recents task-selection transition.
+     * Cleared when a newer navigation gesture starts.
+     */
+    private static boolean suppressForTaskLaunch() {
+        return launchGestureSeq >= 0 && gestureSeq <= launchGestureSeq;
+    }
+
     /** True when MiuiHome's Launcher is in front with nothing of its own going on. */
     private static boolean idleInFront(Activity a) {
         long now = SystemClock.uptimeMillis();
         if (!launcherResumed || a.isDestroyed() || !proxyMode() || touching || animatingNow() || prewarming
-                || now - launchingAt < 2500 || now - recentsAt < 1500) return false;
+                || suppressForTaskLaunch() || now - recentsAt < 1500) return false;
         PowerManager pm = (PowerManager) a.getSystemService(Context.POWER_SERVICE);
         return pm.isInteractive() && !inOverview(a) && ownLauncherOnTop(a);
     }
