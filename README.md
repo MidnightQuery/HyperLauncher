@@ -65,7 +65,7 @@ adb shell settings put global force_fsg_nav_bar 1
 
 ## Build
 
-Needs a JDK (17 or newer) and the Android SDK with build-tools 36.0.0 under `~/Android/Sdk`. The build uses `platforms/android-36` when present and otherwise the newest installed platform; set `ANDROID_PLATFORM` to force a version.
+Needs a JDK (17 or newer) and the Android SDK with build-tools 36.0.0 and platform android-36 under `~/Android/Sdk`.
 
 ```bash
 ./build.sh
@@ -79,19 +79,19 @@ GitHub Actions builds every push and pull request and uploads the APK as an arti
 
 ## How it works
 
-The module runs in one place: inside the system launcher.
+The module runs in two places.
 
 **Inside MiuiHome** (`Module.java`):
 - Makes MiuiHome believe it is still the default home, so it builds its gesture windows and keeps its Launcher activity.
-- Hides MiuiHome's own desktop on launcher-change and resume events (no per-frame listener), so only its recents UI is visible when it comes to the foreground.
-- Keeps three navigation operations separate, because each has its own end state: **entering Recents**, **dismissing Recents**, and **returning HOME**. A gesture records which one it is, and every later decision reads that record:
-  - a Recents gesture never triggers a HOME hand-over;
-  - `checkAndLauncherHome()` runs Xiaomi's own method instead of starting a competing HOME transition, so a swipe into Recents shows the native transition rather than the wallpaper;
-  - a Recents dismissal is only handed back once Xiaomi's own `LauncherStateManager` reports the hidden desktop as the current state (a bounded settle poll is the fallback), so the wallpaper is never left on screen;
-  - task selection from Recents is recognised as an app launch, never as HOME.
-- Hands the screen back to your launcher only after positive evidence, and keeps it recoverable: a HOME request is a lifecycle (`requested` → `submitted` → `relinquished`/`settled`/`timed out`) rather than "startActivity returned". A swallowed request is retried once, a timed-out one never blocks the next gesture, and unknown foreground state never launches anything.
-- Lets the system animate the real HOME hand-over by default, so the launcher's starting window covers a delayed transition (`ag_transition=1` opts back into the instant swap); MiuiHome's own activation still uses the instant swap.
+- Hides MiuiHome's own desktop and shows a picture of your launcher's home screen in its place. The picture copies the fade and zoom MiuiHome applies to its hidden desktop, so it moves as the stock home screen does.
+- Replaces the close-animation target with a floating icon cut from that picture, placed where the app's icon sits in your launcher.
+- Hands the screen back to your launcher after each gesture, behind a cover showing the same picture, with a window transition that jumps straight to its end state (`InstantTransition.java`).
 - Passes touches made during a hand-over on to your launcher, so none are lost.
+
+**Inside your launcher** (`IconSync.java`):
+- Scans the view tree for app icons and reports their positions, with a picture of the home screen, to MiuiHome over a `Messenger`. MiuiHome only accepts messages from the current default launcher's uid.
+- Intercepts app launches from icons and hands them to MiuiHome, which plays its own open animation from that icon. If MiuiHome does not answer, the launcher opens the app itself.
+- Suppresses its own entrance animation when it is brought back after a gesture.
 
 ## Known differences from stock
 
@@ -111,26 +111,24 @@ These global settings are written with the system launcher's permissions:
 | `force_fsg_nav_bar` | Re-enabled when the system turns gestures off after a launcher change. |
 | `ag_wants_fsg`, `ag_last_home` | Remember that gestures were wanted and which launcher was home. |
 | `ag_launch` | Set to `0` to turn off the icon-launch hand-over (`adb shell settings put global ag_launch 0`). |
-| `ag_transition` | `1` uses the instant swap for the HOME hand-over; `0` (default) lets the system animate it. |
-| `ag_debug` | Per-gesture logging (gesture id, kind, Recents phase, every state decision). |
 
 ## Testing
 
-`tools/` holds the adb scripts used during development: a frame-by-frame glitch detector (`glitch.py`), a gesture scan (`scan.sh`), a 20-step battery (`bat.sh`), stress and latency tests, landscape helpers, and `lifecycle.sh`, which runs the Recents/HOME scenario list end to end and prints OK/BAD per scenario from the module's own logs. They assume the tested phone's screen size and a particular icon layout, record to `/tmp/w`, and need `ffmpeg`, `python3`, `numpy` and `Pillow`.
+`tools/` holds the adb scripts used during development: a frame-by-frame glitch detector (`glitch.py`), a gesture scan (`scan.sh`), a 20-step battery (`bat.sh`), stress and latency tests, and landscape helpers. They assume the tested phone's screen size and a particular icon layout, record to `/tmp/w`, and need `ffmpeg`, `python3`, `numpy` and `Pillow`.
 
 ## Layout
 
 ```
 AndroidManifest.xml
 build.sh
-build.ps1               Windows build script (same inputs/outputs as build.sh)
 libs/                 libxposed API jars
 meta/META-INF/xposed/ module entry point, API level, scope
 res/                  strings
 src/lol/drake/hyperlauncher/
     MainActivity.java      the setup screen
     Status.java            how the setup screen asks the hooked processes what state they are in
-    Module.java            MiuiHome-side hooks (gesture tracking, recents lifecycle, HOME hand-over)
+    Module.java            MiuiHome side
+    IconSync.java          launcher side, and the link between the two
     InstantTransition.java window transition that goes straight to its end state
 stubs/                compile-only stand-ins for hidden framework classes
 tools/                test scripts
